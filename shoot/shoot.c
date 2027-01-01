@@ -412,7 +412,7 @@ void single_shoot(void)
 	}
 
 	/* 开火命令：READY 时消费；每次都从当前实际位置出发：
-	 * 首发 1.5 格，之后 1 格，上一发的到位误差自动带上。 */
+	 * 首发 1.1 格，之后 1 格，上一发的到位误差自动带上。 */
 	if ((state == SINGLE_SHOT_READY) && (Flag.singleshoot == 1) && (home_valid != 0))
 	{
 		Flag.singleshoot = 0;      /* 消费这次开火命令，一发一次 */
