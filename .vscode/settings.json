@@ -1,0 +1,31 @@
+{
+    // ===== CMake Tools =====
+    // 本工程由 CMakePresets.json 驱动（预设 Debug / Release，构建目录 build/<preset>）。
+    "cmake.useCMakePresets": "always",
+    "cmake.configureOnOpen": true,
+    "cmake.buildBeforeRun": true,
+
+    // ===== clangd（跳转 / 补全 / 诊断）=====
+    // 本机 PATH 里没有 clangd，ST 扩展默认的 "clangd" 启动不了，
+    // 必须显式指向 STM32Cube 安装包自带的 starm-clangd，否则语言服务器根本不启动。
+    "stm32cube-ide-clangd.path": "cube",
+    // compile_commands.json 由项目根目录的 .clangd 指定（build/Debug）。
+    // CMake 在数据库里把编译器写成了 8.3 短路径（...\bin\AR19DD~1.EXE），
+    // 精确长路径匹配不上，这里用 * 让 clangd 能执行命令里的编译器、读取 newlib 头文件路径。
+    "stm32cube-ide-clangd.arguments": [
+        "starm-clangd",
+        "--query-driver=*",
+        "--background-index"
+    ],
+    "stm32cube-ide-clangd.onConfigChanged": "restart",
+
+    "editor.formatOnSave": false,
+    "emberprobe.sampleFrequencyHz": 30,
+    "cmake.cmakePath": "cube-cmake",
+    "cmake.configureArgs": [
+        "-DCMAKE_COMMAND=cube-cmake"
+    ],
+    "cmake.preferredGenerators": [
+        "Ninja"
+    ]
+}

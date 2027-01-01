@@ -1,0 +1,10 @@
+build
+mx.scratch
+!.settings
+/*.csv
+/*.su
+/exports/
+/Sentry_Gimbal_identify_0x301
+/docs/
+/diagnostics/
+/.agents
