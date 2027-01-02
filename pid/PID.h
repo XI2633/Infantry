@@ -36,6 +36,7 @@ typedef struct {
     float error_last;   //!<@brief 上一次误差
     float error_inter;  //!<@brief 误差积分
     float pid_out;      //!<@brief PID输出
+    float d_deadband;   //!<@brief 微分软死区（误差单位/拍）：|Δe|<=该值时 D=0，超过时按 |Δe|-该值 计 D；0 关闭
 } PID;
 
 /**

@@ -58,17 +58,23 @@ static void Gimbal_Pid_Clear(PID *pid)
 
 /* 模式切换时调用：清掉上一个模式留下的全部控制状态。
  * 和发射的 Shoot_State_Reset() 一样，每进一个新模式清一次：
- * 6 组云台 PID（按模式各一套）的历史全部清零，输出清零由本周期模式分支重写。 */
+ * 云台 PID 的历史全部清零，输出清零由本周期模式分支重写。 */
 void Gimbal_State_Reset(void)
 {
     uint8_t i;
 
+    /* 上 pitch / yaw：按云台模式（INIT/GYRO/AIM/FOLLOW）分区 */
     for (i = 0; i < (uint8_t)GIMBAL_MODE; i++)
     {
         Gimbal_Pid_Clear(&pid_gimbal_position_yaw[i]);
         Gimbal_Pid_Clear(&pid_gimbal_speed_yaw[i]);
         Gimbal_Pid_Clear(&pid_gimbal_position_pitch[i]);
         Gimbal_Pid_Clear(&pid_gimbal_speed_pitch[i]);
+    }
+
+    /* 下 pitch：按 lay/left/lay_static/left_static 分区 */
+    for (i = 0; i < (uint8_t)pitch_mode; i++)
+    { 
         Gimbal_Pid_Clear(&pid_gimbal_position_underpitch[i]);
         Gimbal_Pid_Clear(&pid_gimbal_speed_underpitch[i]);
     }
@@ -187,11 +193,11 @@ void Gimbal_Follow_Control()
 uint8_t lay_done = 1U;
 uint32_t lay_start_tick = 0U;
 
-/* 本次动作的目标：进 lay 时根据当前位置选，趴着(265)就去立起(7705)，反之亦然。 */
+/* 本次动作的目标：进 lay 时根据当前位置选，趴着(275)就去立起(7705)，反之亦然。 */
 static float lay_target = pitch_under_lay;
 
-/* 本次动作用的 PID 组：上去（立起）用 GYRO，下来（趴下）用 INIT。 */
-static eGimbalPidMode lay_pid_idx = INIT;
+/* 本次动作用的 PID 组：立起用 left 组，趴下用 lay 组。 */
+static eUnderPitchPidMode lay_pid_idx = lay;
 
 #define LAY_ARRIVE_TOL   5.0f   /* 到位位置死区（counts） */
 #define LAY_SPEED_TOL    10.0f   /* 到位速度死区（raw/100，上台再调） */
@@ -212,17 +218,17 @@ void Lay_OnSwitch(void)
     if (d_lay < 0.0f) d_lay = -d_lay;
     if (d_up  < 0.0f) d_up  = -d_up;
 
-    /* 现在更靠近 265（趴着）就去 7705（立起，用 GYRO 组），
-       反之去 265（趴下，用 INIT 组）。 */
+    /* 现在更靠近 275（趴着）就去 7705（立起，用 left 组），
+       反之去 275（趴下，用 lay 组）。 */
     if (d_lay < d_up)
     {
-        lay_target  = pitch_under_left;   /* 上 */
-        lay_pid_idx = GYRO;
+        lay_target  = pitch_under_left;   /* 立起（起身） */
+        lay_pid_idx = left;
     }
     else
     {
-        lay_target  = pitch_under_lay;    /* 下 */
-        lay_pid_idx = INIT;
+        lay_target  = pitch_under_lay;    /* 趴下 */
+        lay_pid_idx = lay;
     }
 
     lay_done = 0U;
@@ -284,12 +290,12 @@ void Gimbal_Center(void)
    PID_Control(Yaw_feedback.speed,pid_gimbal_position_yaw[INIT].pid_out, &pid_gimbal_speed_yaw[INIT], 10000);
    PID_Encoder_Control(pitch_up_feedback.position, pitch_up_center, &pid_gimbal_position_pitch[INIT], 8192.0f, 10000);
    PID_Control(pitch_up_feedback.speed,pid_gimbal_position_pitch[INIT].pid_out, &pid_gimbal_speed_pitch[INIT],10000);
-   PID_Encoder_Control(pitch_down_feedback.position, pitch_down_center, &pid_gimbal_position_underpitch[INIT], 8192.0f, 10000);
-   PID_Control(pitch_down_feedback.speed,pid_gimbal_position_underpitch[INIT].pid_out, &pid_gimbal_speed_underpitch[INIT],10000);
+   PID_Encoder_Control(pitch_down_feedback.position, pitch_down_center, &pid_gimbal_position_underpitch[lay], 8192.0f, 10000);
+   PID_Control(pitch_down_feedback.speed,pid_gimbal_position_underpitch[lay].pid_out, &pid_gimbal_speed_underpitch[lay],10000);
 
    Gimbal_data[0] = (int16_t)pid_gimbal_speed_yaw[INIT].pid_out;
    Gimbal_data[2] = (int16_t)pid_gimbal_speed_pitch[INIT].pid_out;  /* 0x303 上俯仰 */
-   Gimbal_data[1] = (int16_t)pid_gimbal_speed_underpitch[INIT].pid_out;
+   Gimbal_data[1] = (int16_t)pid_gimbal_speed_underpitch[lay].pid_out;
 }
 
 void Gimbal_Stop()

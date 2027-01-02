@@ -99,8 +99,21 @@ void PID_Encoder_Control(float current, float expected, PID *parameter, float ma
     if (parameter->error_inter < -parameter->iout_limit)
         parameter->error_inter = -parameter->iout_limit;
 
+    /* 微分软死区：静止时编码值 1 count 的来回跳（|Δe|<=死区）直接忽略，
+     * 真正运动（|Δe| 超过死区）按 (|Δe|-死区) 计微分，避免量化跳变被 Kd 放大。 */
+    float d_error = parameter->error_now - parameter->error_last;
+    if (parameter->d_deadband > 0.0f) {
+        if (d_error > parameter->d_deadband) {
+            d_error -= parameter->d_deadband;
+        } else if (d_error < -parameter->d_deadband) {
+            d_error += parameter->d_deadband;
+        } else {
+            d_error = 0.0f;
+        }
+    }
+
     parameter->pid_out = parameter->Kp * parameter->error_now + parameter->Ki * parameter->error_inter +
-                         parameter->Kd * (parameter->error_now - parameter->error_last);
+                         parameter->Kd * d_error;
     if (parameter->pid_out > pidout_limit) {
         parameter->pid_out = pidout_limit;
     }
@@ -157,6 +170,7 @@ void Pid_Init(PID *parameter, float kp, float ki, float kd, float i_limit)
 	parameter->Ki = ki;
 	parameter->Kd = kd;
 	parameter->iout_limit = i_limit;
+	parameter->d_deadband = 0.0f;
 }
 
 void Pid_FFB_Init(PID_FFB *parameter, float kp, float ki, float kd, float kf, float i_limit)

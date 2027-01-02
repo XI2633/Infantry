@@ -5,6 +5,7 @@
 #include "main.h"
 #include "can_init.h"
 #include "pid.h"
+#include "remote.h"
 #include <stdint.h>
 
 
@@ -19,10 +20,10 @@
 #define yaw_center 0.0f
 #define pitch_down_center 0.0f
 #define pitch_up_center 0.0f
-#define pitch_under_lay 265.0f
-#define pitch_under_left 7705.0f
-#define pitch_max 7150.0f
-#define pitch_min 4970.0f
+#define pitch_under_lay 275.0f
+#define pitch_under_left 7715.0f
+#define pitch_max 5797.0f
+#define pitch_min 3900.0f
 #define SingleShot  19456.0f    //  单发编码值 电机一圈编码值*减速比/齿轮数
 
 
@@ -38,10 +39,10 @@
 /* 旧回零的退让量；新回零在转速突变点直接停住，不再退让。 */
 #define SINGLE_SHOT_IDLE_GAP         (SingleShot * 0.10f)
 
-/* 起始位是弹刚被轮子咬住的位置，那颗弹会被常转的轮子带走；
- * 第一发从当前位置走 1.3 个弹位，把下一颗送过轮隙并留下余量。
- * 之后每发走完整 SingleShot。 */
-#define SINGLE_SHOT_FIRST_ANGLE      (SingleShot * 1.1f)
+/* 回零检测到起始位后，自动走这个角度到待发位（上膛），到位后再进 READY；
+ * 之后每次触发都走完整 SingleShot。0.5 格时待发弹停在轮口后半格，轮子够不到；
+ * 再小容易空发，再大（>0.7 格）待发弹会进入轮子的咬合区。 */
+#define SINGLE_SHOT_FIRST_ANGLE      (SingleShot * 0.5f)
 
 /* ---- 回零（摩擦轮常开，检测两轮转速突变找起始位） ---- */
 #define SINGLE_SHOT_HOME_SPEED         500.0f   /* 回零转速（电机轴 RPM），越低越温柔 */
@@ -49,8 +50,8 @@
 #define SINGLE_SHOT_HOME_WHEEL_JUMP_DELTA       100.0f  /* 轮速相邻周期变化阈值（RPM）；掉速小就降，误触发就升 */
 #define SINGLE_SHOT_HOME_WHEEL_JUMP_HOLD_CYCLES 5U      /* 两轮各自突变的保持窗口（2ms/拍） */
 #define SINGLE_SHOT_HOME_SETTLE_TIMEOUT_MS      2000U   /* 等拨弹盘停稳、两轮到速的超时 */
-#define SINGLE_SHOT_HOME_MAX_TRAVEL    (SingleShot * 1.2f) /* 最大回零行程，超过判空仓/卡链 */
-#define SINGLE_SHOT_HOME_TIMEOUT_MS    800U     /* 回零超时（兜底） */
+#define SINGLE_SHOT_HOME_MAX_TRAVEL    (SingleShot * 8.5f) /* 最大回零行程：星轮一圈 8 个弹位，留 0.5 余量 */
+#define SINGLE_SHOT_HOME_TIMEOUT_MS    3000U    /* 回零超时（兜底）：500 RPM 走 8.5 格约 2.4s */
 
 /* 旧的堵转判据，已不用。 */
 #define SINGLE_SHOT_HOME_STALL_SPEED   120.0f
@@ -71,6 +72,28 @@
  * 不要再用 SHOOT_PID_LIMIT=8000；单发一次只走一个弹位，不需要连发那么大。 */
 #define SINGLE_SHOT_MOVE_SPEED_LIMIT   2000.0f  /* 走位速度目标上限（电机轴 RPM） */
 #define SINGLE_SHOT_MOVE_CURRENT_LIMIT 5000.0f  /* 走位电流上限（C620 单位，约 6 A） */
+
+/* ---- 单发卡弹反转 ----
+ * 走位中拨弹盘离目标还差 POS_TOL 以上、转速连续低于 JAM_STALL_SPEED 达到
+ * JAM_STALL_CYCLES 拍（2ms/拍），并且两摩擦轮正常、拨弹盘反馈在线，就认为
+ * 拨弹盘卡住：先反转 JAM_BACK_ANGLE，再把这一发改成
+ *   目标 = 当前实际位置 + (这一发步长 + 实际反转的编码值)
+ * 把反转量补回来。 */
+#define SINGLE_SHOT_JAM_STALL_SPEED      100.0f   /* 卡住判据的转速上限（RPM） */
+#define SINGLE_SHOT_JAM_STALL_CYCLES     50U      /* 连续低速拍数：2ms × 50 = 100ms */
+#define SINGLE_SHOT_JAM_BACK_ANGLE       (SingleShot * 0.10f) /* 卡住时反转的编码值，别太大 */
+#define SINGLE_SHOT_JAM_BACK_TIMEOUT_MS  300U     /* 反转超时（兜底） */
+#define SINGLE_SHOT_JAM_MAX_RETRY        2U       /* 一发最多反转重试几次 */
+#define SINGLE_SHOT_JAM_WHEEL_OK_SPEED   5000.0f  /* “摩擦轮正常”的转速下限（RPM） */
+
+/* ---- 单发没到位补转 ----
+ * 走位超时还差 POS_TOL 以上（没转到位）：目标再往前补 SUPPLEMENT_ANGLE，
+ * 下一发的步长减去这次补转量（长期平均仍是一发一个弹位）。
+ * 补转后再次超时仍不到位才进 ERROR。 */
+#define SINGLE_SHOT_SUPPLEMENT_ANGLE     (SingleShot * 0.10f) /* 没到位时补转的编码值 */
+#define SINGLE_SHOT_SUPPLEMENT_MAX       1U       /* 一发最多补转几次 */
+#define SINGLE_SHOT_MIN_STEP             (SingleShot * 0.25f) /* 扣补转后下一发的最小步长 */
+
 /* 函数超过这个时间没被调用，就认为已经退出单发模式；
  * 下次再被调用时重新回零。任务周期 2 ms，100 ms 足够区分。 */
 #define SINGLE_SHOT_SESSION_GAP_MS   100U
@@ -87,8 +110,9 @@ typedef enum {
     SINGLE_SHOT_ALIGN,       /* 旧回零退让，已不用 */
     SINGLE_SHOT_READY,       /* 停在起始位，等开火命令；摩擦轮常开 */
     SINGLE_SHOT_SPINUP,      /* 旧起转等待，已不用 */
-    SINGLE_SHOT_MOVING,      /* 拨弹盘走一发（首发 1.5 格，之后 1 格） */
-    SINGLE_SHOT_ERROR        /* 回零/走位超时，锁存到下次重新进入单发 */
+    SINGLE_SHOT_MOVING,      /* 拨弹盘走一发（首发 FIRST_ANGLE，之后 SingleShot） */
+    SINGLE_SHOT_ERROR,       /* 回零/走位超时，锁存到下次重新进入单发 */
+    SINGLE_SHOT_BACKOFF      /* 走位中卡住：先反转一点，再重新走这一发 */
 } SingleShotState;
 
 #define DM4310_encoder  0.0f
@@ -134,7 +158,7 @@ typedef struct {
     uint8_t status;         // 状态标志
 } DM4310_FeedbackTypeDef;
 
-/* 电机反馈超时检测：超过 20 ms 没收到反馈即判定该电机离线。 */
+/* 电机反馈超时检测：超过 20 ms 没收到反馈即判定电机离线。 */
 #define MOTOR_TIMEOUT_MS 20U
 
 typedef struct
@@ -182,9 +206,22 @@ typedef enum{
     INIT = 0,
     GYRO = 1,
     AIM = 2,
-	FOLLOW = 3,  
+	FOLLOW = 3,
     GIMBAL_MODE = 4
 }eGimbalPidMode;
+
+
+/* 下 pitch（lay 动作）的 PID 槽位：
+ * lay = 趴下（去 pitch_under_lay），left = 立起（去 pitch_under_left），
+ * lay_static / left_static 预留给到位后的静止保持。 */
+typedef enum{
+    lay = 0,
+    left = 1,
+    lay_static = 2,
+	left_static = 3,
+    pitch_mode = 4
+}eUnderPitchPidMode;
+
 
 typedef struct{
 
@@ -234,6 +271,7 @@ typedef enum {
 
 
 extern eGimbalPidMode GimbalPidMode;
+extern eUnderPitchPidMode UnderPitchPidMode;
 extern estatus status;
 extern efalg Flag;
 extern RC Rc;
@@ -258,8 +296,8 @@ float Encoded_to_Angle(float encoded, float max_encoded);
 extern PID pid_shoot_fedding;
 extern PID pid_shoot_Friction_left;
 extern PID pid_shoot_Friction_right;
-extern PID pid_gimbal_position_underpitch[GIMBAL_MODE];
-extern PID pid_gimbal_speed_underpitch[GIMBAL_MODE];
+extern PID pid_gimbal_position_underpitch[pitch_mode];
+extern PID pid_gimbal_speed_underpitch[pitch_mode];
 extern PID pid_gimbal_position_pitch[GIMBAL_MODE]; 
 extern PID pid_gimbal_speed_pitch[GIMBAL_MODE];
 extern PID pid_gimbal_position_yaw[GIMBAL_MODE];

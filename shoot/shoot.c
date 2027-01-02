@@ -39,6 +39,14 @@ static uint32_t home_tick      = 0;     /* 回零计时起点（等停稳 / 送�
 static uint32_t last_call_tick = 0;
 static uint32_t move_tick      = 0;
 
+/* 单发卡弹 / 补转状态（见 single_shoot()）。 */
+static float    shot_step         = 0.0f;  /* 当前这一发计划走的编码值（含补转，不含反转补偿） */
+static float    next_shot_trim    = 0.0f;  /* 上一发补转的量，下一发的步长里扣掉 */
+static uint8_t  jam_retry_cnt     = 0;     /* 这一发已经反转重试的次数 */
+static uint8_t  supplement_cnt    = 0;     /* 这一发已经补转的次数 */
+static uint16_t jam_stall_cnt     = 0;     /* 走位中连续低速的周期数 */
+static float    backoff_start_pos = 0.0f;  /* 检测到卡住时的拨弹盘位置 */
+
 /* 单发信号（shoot_signal）拨动检测的状态，见 SingleShot_Signal_Update()。 */
 static uint8_t  signal_armed      = 0;  /* 1：已回中停稳，允许下一次拨动 */
 static uint16_t signal_center_cnt = 0;  /* 连续在中位的周期数 */
@@ -84,6 +92,13 @@ void Shoot_State_Reset(void)
 	home_tick      = 0;
 	last_call_tick = 0;
 	move_tick      = 0;
+
+	shot_step         = 0.0f;
+	next_shot_trim    = 0.0f;
+	jam_retry_cnt     = 0;
+	supplement_cnt    = 0;
+	jam_stall_cnt     = 0;
+	backoff_start_pos = 0.0f;
 
 	signal_armed      = 0;
 	signal_center_cnt = 0;
@@ -147,6 +162,16 @@ uint8_t Friction_Wheel_Ready(void)
     }
 
     return (ready_cnt >= FRICTION_READY_CYCLES) ? 1U : 0U;
+}
+
+/* 单发卡弹判据里的“摩擦轮正常”：两轮在线，且转速没有掉下来（左右轮方向相反，
+ * 取绝对值）。不要求精确到 6000，给带弹掉速留余量。 */
+static uint8_t SingleShot_Wheels_Normal(void)
+{
+	return ((MotorCheck.friction_left.online  != 0) &&
+	        (MotorCheck.friction_right.online != 0) &&
+	        (ABS(friction_feedback[0].speed) >= SINGLE_SHOT_JAM_WHEEL_OK_SPEED) &&
+	        (ABS(friction_feedback[1].speed) >= SINGLE_SHOT_JAM_WHEEL_OK_SPEED)) ? 1U : 0U;
 }
 
 void Feeding_CONTROL(void)  //拨弹盘控制
@@ -258,9 +283,13 @@ void SingleShot_Signal_Update(void)
  * - 进单发摩擦轮就一直开。等拨弹盘停稳、两轮到速后，拨弹盘低速正转；
  *   两个摩擦轮的转速同时突变（弹被轮子咬住）时停住拨弹盘，当前位置
  *   就是起始位 home_pos。不依赖上电时拨弹盘的机械位置。
- * - 首发从当前实际位置走 1.5 个弹位；之后每发从上一发实际停下的位置
- *   走 1 个弹位，每次都把上一发的到位误差带上。
- * - 回零/走位超时进入 SINGLE_SHOT_ERROR，锁存到下次重新进入单发模式。 */
+ * - 回零找到起始位后，自动走 SINGLE_SHOT_FIRST_ANGLE（0.5 格）上膛到待发位，
+ *   到位后进 READY；之后每次触发都从实际位置走 1 个弹位，上一发的到位误差
+ *   自动带上；上一发补转过的话，这一发扣掉补转量。
+ * - 走位中拨弹盘卡住（离目标还远但连续低速，两轮正常、拨弹盘在线）：先反转
+ *   一点，再按“这一发步长 + 实际反转编码值”重新走这一发。
+ * - 走位超时还没到位：目标再补转一点，下一发扣掉补转量；补转后仍不到位才进
+ *   SINGLE_SHOT_ERROR，锁存到下次重新进入单发模式。 */
 void single_shoot(void)
 {
 	uint32_t now = HAL_GetTick();
@@ -282,6 +311,13 @@ void single_shoot(void)
 		home_jump_hold[1] = 0;
 		last_wheel_speed[0] = friction_feedback[0].speed;
 		last_wheel_speed[1] = friction_feedback[1].speed;
+
+		shot_step         = 0.0f;
+		next_shot_trim    = 0.0f;
+		jam_retry_cnt     = 0;
+		supplement_cnt    = 0;
+		jam_stall_cnt     = 0;
+		backoff_start_pos = 0.0f;
 
 		Flag.singleshoot = 0;      /* 清掉旧命令，避免一进模式就自动开火 */
 		state     = SINGLE_SHOT_HOMING;
@@ -365,16 +401,26 @@ void single_shoot(void)
 		}
 
 		if ((home_jump_hold[0] > 0U) && (home_jump_hold[1] > 0U))
-		{ 			Feeding_Stop();
+		{
+			Feeding_Stop();
 			home_pos   = (float)pos;
 			home_valid = 1;
-			shoot.target_angle = home_pos;
+
+			/* 回零后自动上膛：先走 SINGLE_SHOT_FIRST_ANGLE（0.5 格）到待发位，
+			 * 由 MOVING 逻辑走到位后切 READY；之后第一拨就是正常的 1.0 格单发，
+			 * 不再空占一次触发。 */
+			shot_step          = SINGLE_SHOT_FIRST_ANGLE;
+			shoot.target_angle = home_pos + SINGLE_SHOT_DIR * shot_step;
+			first_shot         = 0;
+			jam_retry_cnt      = 0;
+			supplement_cnt     = 0;
+			jam_stall_cnt      = 0;
 
 			Shoot_Pid_Clear(&pid_shoot_fedding);
 			Shoot_Pid_Clear(&pid_shoot_position);
 			Shoot_Pid_Clear(&pid_shoot_speed);
 
-			state     = SINGLE_SHOT_READY;
+			state     = SINGLE_SHOT_MOVING;
 			move_tick = now;
 			return;
 		}
@@ -389,47 +435,142 @@ void single_shoot(void)
 		return;
 	}
 
-	/* ---------------- READY / MOVING：摩擦轮一直开 ---------------- */
+	/* ---------------- READY / MOVING / BACKOFF：摩擦轮一直开 ---------------- */
 	Friction_Wheel_Control();
 
-	/* 走位结束判定：位置到位 + 转速停稳 + 电机在线。 */
-	if (state == SINGLE_SHOT_MOVING)
+	/* 卡住后先反转：反转到位或超时后回到走位，这一发的目标改成
+	 * 当前实际位置 + (这一发步长 + 实际反转的编码值)，把反转量补回来。 */
+	if (state == SINGLE_SHOT_BACKOFF)
 	{
-		if ((ABS(shoot.target_angle - (float)pos) <= SINGLE_SHOT_POS_TOL) &&
-		    (ABS(feeding_feedback.speed) <= SINGLE_SHOT_SPEED_TOL) &&
-		    (MotorCheck.feeding.online != 0))
+		if (((ABS(shoot.target_angle - (float)pos) <= SINGLE_SHOT_POS_TOL) &&
+		     (ABS(feeding_feedback.speed) <= SINGLE_SHOT_SPEED_TOL) &&
+		     (MotorCheck.feeding.online != 0)) ||
+		    ((now - move_tick) >= SINGLE_SHOT_JAM_BACK_TIMEOUT_MS))
 		{
-			state = SINGLE_SHOT_READY;
-		}
-		else if ((now - move_tick) >= SINGLE_SHOT_TIMEOUT_MS)
-		{
-			/* 超时还没到位：锁存故障，不再当 READY 用。 */
-			state = SINGLE_SHOT_ERROR;
-			Friction_Wheel_Stop();
-			Feeding_Stop();
-			return;
+			float rev = SINGLE_SHOT_DIR * (backoff_start_pos - (float)pos);
+
+			if (rev < 0.0f)
+			{
+				rev = 0.0f;   /* 没退回去就不补 */
+			}
+
+			shoot.target_angle = (float)pos + SINGLE_SHOT_DIR * (shot_step + rev);
+
+			Shoot_Pid_Clear(&pid_shoot_position);
+			Shoot_Pid_Clear(&pid_shoot_speed);
+			jam_stall_cnt = 0;
+
+			state     = SINGLE_SHOT_MOVING;
+			move_tick = now;
 		}
 	}
 
-	/* 开火命令：READY 时消费；每次都从当前实际位置出发：
-	 * 首发 1.1 格，之后 1 格，上一发的到位误差自动带上。 */
+	/* 走位：到位判定、卡住反转、没到位补转。 */
+	if (state == SINGLE_SHOT_MOVING)
+	{
+		float remain = SINGLE_SHOT_DIR * (shoot.target_angle - (float)pos);
+
+		if ((ABS(shoot.target_angle - (float)pos) <= SINGLE_SHOT_POS_TOL) &&
+		    (ABS(feeding_feedback.speed) <= SINGLE_SHOT_SPEED_TOL) &&
+		    (MotorCheck.feeding.online != 0))
+		{ 
+		   	state = SINGLE_SHOT_READY;          
+		}                    
+		else          
+		{        
+			/* 卡住判据：离目标还差 POS_TOL 以上，但连续 JAM_STALL_CYCLES 拍
+			 * 转速都低于 JAM_STALL_SPEED。 */ 
+			if ((remain > SINGLE_SHOT_POS_TOL) &&
+			    (ABS(feeding_feedback.speed) < SINGLE_SHOT_JAM_STALL_SPEED) &&
+			    (MotorCheck.feeding.online != 0))
+			{
+				if (jam_stall_cnt < 0xFFFFU)
+				{
+					jam_stall_cnt++;
+				}
+			}  
+			else
+			{  
+				jam_stall_cnt = 0;
+			}  
+
+			if ((jam_stall_cnt >= SINGLE_SHOT_JAM_STALL_CYCLES) &&
+			    (jam_retry_cnt < SINGLE_SHOT_JAM_MAX_RETRY) &&
+			    (SingleShot_Wheels_Normal() != 0))
+			{
+				/* 摩擦轮正常、拨弹盘反馈正常但卡住：先反转一点，再重新走这一发。 */
+				jam_retry_cnt++;
+				jam_stall_cnt     = 0;
+				backoff_start_pos = (float)pos;
+
+				shoot.target_angle = (float)pos -
+				                     SINGLE_SHOT_DIR * SINGLE_SHOT_JAM_BACK_ANGLE;
+
+				Shoot_Pid_Clear(&pid_shoot_position);
+				Shoot_Pid_Clear(&pid_shoot_speed);
+
+				state     = SINGLE_SHOT_BACKOFF;
+				move_tick = now;
+			}
+			else if ((now - move_tick) >= SINGLE_SHOT_TIMEOUT_MS)
+			{
+				if ((remain > SINGLE_SHOT_POS_TOL) &&
+				    (supplement_cnt < SINGLE_SHOT_SUPPLEMENT_MAX) &&
+				    (SingleShot_Wheels_Normal() != 0) &&
+				    (MotorCheck.feeding.online != 0))
+				{
+					/* 没转到位：目标再往前补转一点；下一发扣掉这个量。 */
+					supplement_cnt++;
+					shoot.target_angle += SINGLE_SHOT_DIR * SINGLE_SHOT_SUPPLEMENT_ANGLE;
+					shot_step          += SINGLE_SHOT_SUPPLEMENT_ANGLE;
+					next_shot_trim     += SINGLE_SHOT_SUPPLEMENT_ANGLE;
+					jam_stall_cnt = 0;
+					move_tick = now;
+				}
+				else
+				{
+					/* 超时还没到位：锁存故障，不再当 READY 用。 */
+					state = SINGLE_SHOT_ERROR;
+					Friction_Wheel_Stop();
+					Feeding_Stop();
+					return;
+				}
+			}
+		}
+	}       
+            
+	/* 开火命令：READY 时消费；每次都从当前实际位置出发走 1 个弹位，
+	 * 上一发的到位误差自动带上；上一发补转过的话，这一发步长扣掉补转量。
+	 * （首发余量 SINGLE_SHOT_FIRST_ANGLE 已在回零后自动走掉，first_shot 已清 0。） */
 	if ((state == SINGLE_SHOT_READY) && (Flag.singleshoot == 1) && (home_valid != 0))
 	{
+		float base_step = (first_shot != 0) ? SINGLE_SHOT_FIRST_ANGLE : SingleShot;
+		float step      = base_step - next_shot_trim;
+
+		if (step < SINGLE_SHOT_MIN_STEP)
+		{
+			step = SINGLE_SHOT_MIN_STEP;
+		}            
+		next_shot_trim = 0.0f;     /* 补转量只从下一发里扣一次 */
+
 		Flag.singleshoot = 0;      /* 消费这次开火命令，一发一次 */
 
-		shoot.target_angle = (float)pos +
-		                     SINGLE_SHOT_DIR *
-		                     ((first_shot != 0) ? SINGLE_SHOT_FIRST_ANGLE : SingleShot);
+		shot_step = step;
+		shoot.target_angle = (float)pos + SINGLE_SHOT_DIR * step;
 		first_shot = 0;
+
+		jam_retry_cnt  = 0;
+		supplement_cnt = 0;
+		jam_stall_cnt  = 0;
 
 		Shoot_Pid_Clear(&pid_shoot_position);
 		Shoot_Pid_Clear(&pid_shoot_speed);
 
 		state     = SINGLE_SHOT_MOVING;
-		move_tick = now;
-	}
+		move_tick = now;     
+	}  
 
-	/* 位置 → 速度串级（ALIGN/READY/SPINUP/MOVING 共用）。
+	/* 位置 → 速度串级（READY/MOVING/BACKOFF 共用）。
 	 * 单发走位用独立限幅，不用连发的 SHOOT_PID_LIMIT=8000。 */
 	PID_Control(feeding_feedback.position_continue, shoot.target_angle,
 	            &pid_shoot_position, SINGLE_SHOT_MOVE_SPEED_LIMIT);
@@ -441,10 +582,10 @@ void single_shoot(void)
 	vofa_send(4, (float)feeding_feedback.speed, (float)feeding_feedback.current,
 	          shoot.target_angle, (float)feeding_feedback.position_continue);
 #endif
-}
+}     
 void Shoot_heat_control()
 {
-	
+	                                                
 }
 
 void Shoot_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)

@@ -15,8 +15,8 @@
 PID pid_shoot_fedding;
 PID pid_shoot_Friction_left;
 PID pid_shoot_Friction_right;
-PID pid_gimbal_position_underpitch[GIMBAL_MODE];
-PID pid_gimbal_speed_underpitch[GIMBAL_MODE];
+PID pid_gimbal_position_underpitch[pitch_mode];
+PID pid_gimbal_speed_underpitch[pitch_mode];
 PID pid_gimbal_position_pitch[GIMBAL_MODE];
 PID pid_gimbal_speed_pitch[GIMBAL_MODE];
 PID pid_gimbal_position_yaw[GIMBAL_MODE];
@@ -29,6 +29,8 @@ efalg Flag;
 eaim Aim;
 eGIMBALMODE  Gimbal_Mode;
 eSHOOTMODE   Shoot_Mode;
+eGimbalPidMode     GimbalPidMode;
+eUnderPitchPidMode UnderPitchPidMode;
 RC Rc;
 
 
@@ -67,7 +69,7 @@ void CAN_FEEDBACK(CAN_HandleTypeDef *hcan,uint32_t id,Motor_FeedbackTypeDef *mot
    motor_fb->current = (can_rx_data[4] << 8) | can_rx_data[5];
    motor_fb->temperature = can_rx_data[6];
    motor_fb->status = can_rx_data[7];
-	
+
 }
 
 void CAN_FEEDBACK_feeding(CAN_HandleTypeDef *hcan,uint32_t id,Motor_FeedbackTypeDef *motor_fb,uint8_t can_rx_data[8])
@@ -76,7 +78,7 @@ void CAN_FEEDBACK_feeding(CAN_HandleTypeDef *hcan,uint32_t id,Motor_FeedbackType
 	motor_fb->position = (can_rx_data[0] << 8) | can_rx_data[1];
     motor_fb->speed  = ((can_rx_data[2] << 8)|can_rx_data[3]);
     motor_fb->current = (can_rx_data[4] << 8) | can_rx_data[5];
-    motor_fb->temperature = can_rx_data[6]; 
+    motor_fb->temperature = can_rx_data[6];
     motor_fb->status = can_rx_data[7];
 	 int16_t diff = motor_fb->position - last_MechanicalAngle;
 	if(diff>4096)
@@ -179,13 +181,12 @@ void all_motor_status_clear()     //所有状态机默认异常 正常收到信�
 void remote_mode(void)
 {
 
-    
     if(remote.s1==left_down&&remote.s2==right_down)
     { Rc.gimbal_mode=gimbal_stop;    Rc.shoot_mode=shoot_stop; }
     if(remote.s1==left_down&&remote.s2==right_up)
     { Rc.gimbal_mode=gimbal_stop;  Rc.shoot_mode=shoot_feeding; }
     if(remote.s1==left_down&&remote.s2==right_center)
-    { Rc.gimbal_mode=gimbal_stop;  Rc.shoot_mode=shoot_signal;  }
+    { Rc.gimbal_mode=gimbal_common;  Rc.shoot_mode=shoot_common;  }
 
     if(remote.s1==left_up&&remote.s2==right_up)
     { Rc.gimbal_mode=gimbal_common; Rc.shoot_mode=shoot_signal; }
@@ -195,12 +196,12 @@ void remote_mode(void)
     { Rc.gimbal_mode=gimbal_common;  Rc.shoot_mode=shoot_stop; }
 
     if(remote.s1==left_center&&remote.s2==right_center)
-    { Rc.gimbal_mode=gimbal_common;     Rc.shoot_mode=shoot_common;  }
+    { Rc.gimbal_mode=gimbal_common;     Rc.shoot_mode=shoot_signal;  }
     if(remote.s1==left_center&&remote.s2==right_up)
     { Rc.gimbal_mode=gimbal_lay;     Rc.shoot_mode=shoot_stop;  }
     if(remote.s1==left_center&&remote.s2==right_down)   
     // { Rc.gimbal_mode=gimbal_lay;     Rc.shoot_mode=shoot_common;  };
-    { Rc.gimbal_mode=gimbal_common;     Rc.shoot_mode=shoot_onlyfriction;  };
+    { Rc.gimbal_mode=gimbal_common;     Rc.shoot_mode=shoot_stop;  };
     
 }
  
@@ -220,30 +221,31 @@ void PID_shoot_init(void)
 
 void PID_gimbal_init(void)
 {
-        Pid_Init(&pid_gimbal_position_underpitch[INIT], 2, 0, 0, 0);
-        Pid_Init(&pid_gimbal_speed_underpitch[INIT], 3, 0, 0, 0);
-        Pid_Init(&pid_gimbal_position_pitch[INIT], 5, 0,36 , 0);
+        Pid_Init(&pid_gimbal_position_underpitch[lay], 2, 0, 0, 0);
+        Pid_Init(&pid_gimbal_speed_underpitch[lay], 2.5, 0, 0, 0);
+        Pid_Init(&pid_gimbal_position_pitch[INIT], 12, 0, 47.5, 0);
+        pid_gimbal_position_pitch[INIT].d_deadband = 1.0f;   /* 位置环 D 软死区 1 count，滤掉 1-count 量化跳变 */
         Pid_Init(&pid_gimbal_speed_pitch[INIT], 20, 0.1, 0, 100);
         Pid_Init(&pid_gimbal_position_yaw[INIT], 0, 0 , 0, 0);   
         Pid_Init(&pid_gimbal_speed_yaw[INIT], 0, 0, 0, 0);
 
 
-        Pid_Init(&pid_gimbal_position_underpitch[AIM], 0, 0, 0, 0);
-        Pid_Init(&pid_gimbal_speed_underpitch[AIM], 0, 0, 0, 0);
+        Pid_Init(&pid_gimbal_position_underpitch[lay_static], 0, 0, 0, 0);
+        Pid_Init(&pid_gimbal_speed_underpitch[lay_static], 0, 0, 0, 0);
         Pid_Init(&pid_gimbal_position_pitch[AIM], 0, 0, 0, 0);
         Pid_Init(&pid_gimbal_speed_pitch[AIM], 0, 0, 0, 0);
         Pid_Init(&pid_gimbal_position_yaw[AIM], 0, 0, 0, 0);
         Pid_Init(&pid_gimbal_speed_yaw[AIM], 0, 0, 0, 0);
 
-        Pid_Init(&pid_gimbal_position_underpitch[FOLLOW], 0, 0, 0, 0);
-        Pid_Init(&pid_gimbal_speed_underpitch[FOLLOW], 0, 0, 0, 0);
+        Pid_Init(&pid_gimbal_position_underpitch[left_static], 0, 0, 0, 0);
+        Pid_Init(&pid_gimbal_speed_underpitch[left_static], 0, 0, 0, 0);
         Pid_Init(&pid_gimbal_position_pitch[FOLLOW], 0, 0, 0, 0);
         Pid_Init(&pid_gimbal_speed_pitch[FOLLOW], 0, 0, 0, 0);
         Pid_Init(&pid_gimbal_position_yaw[FOLLOW], 0, 0, 0, 0);
         Pid_Init(&pid_gimbal_speed_yaw[FOLLOW], 0, 0, 0, 0);
 
-        Pid_Init(&pid_gimbal_position_underpitch[GYRO], 1, 0, 0, 0);
-        Pid_Init(&pid_gimbal_speed_underpitch[GYRO], 2, 0, 0, 0);
+        Pid_Init(&pid_gimbal_position_underpitch[left], 1, 0, 0, 0);
+        Pid_Init(&pid_gimbal_speed_underpitch[left], 2, 0, 0, 0);
         Pid_Init(&pid_gimbal_position_pitch[GYRO], 0, 0, 0, 0);
         Pid_Init(&pid_gimbal_speed_pitch[GYRO], 0, 0, 0, 0);
         Pid_Init(&pid_gimbal_position_yaw[GYRO], 0, 0, 0, 0);
